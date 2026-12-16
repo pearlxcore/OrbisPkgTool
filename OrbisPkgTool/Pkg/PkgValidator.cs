@@ -28,6 +28,9 @@ public readonly record struct ValidationWarning(string Stage, string Structure, 
 /// <summary>Options controlling <see cref="PkgValidator"/> behavior.</summary>
 public sealed class ValidationOptions
 {
+    /// <summary>Require the supported single-chunk map and all PlayGo checksums.</summary>
+    public bool CheckPlayGo { get; init; }
+
     /// <summary>
     /// When true, all-zero stored digests and signatures are reported as warnings
     /// (via the <i>warnings</i> callback) instead of throwing. Non-zero but mismatched
@@ -125,6 +128,8 @@ public static class PkgValidator
             using var innerFs = File.OpenRead(tmpInner);
             var innerReader = PfsReader.Open(new BigEndianReader(innerFs), 0);
             ValidatePfsBlocks(innerReader, innerReader.Header, "inner PFS");
+            if (options.CheckPlayGo)
+                ValidatePlayGo(reader, pkgLen, innerFs.Length);
         }
         finally
         {
@@ -215,9 +220,11 @@ public static class PkgValidator
     {
         pfsc.Position = 0;
         var hdr = new byte[0x30];
-        if (pfsc.Read(hdr, 0, hdr.Length) != hdr.Length
+        if (pfsc.ReadAtLeast(hdr, hdr.Length, throwOnEndOfStream: false) != hdr.Length
             || hdr[0] != 'P' || hdr[1] != 'F' || hdr[2] != 'S' || hdr[3] != 'C')
             throw new ValidationFailure("pfsc", "header", "0x00", "bad PFSC magic");
+        if (BitConverter.ToUInt32(hdr, 0x0C) != PfsFormat.BlockSize)
+            throw new ValidationFailure("pfsc", "header", "0x0C", "unsupported block size");
         long tableOff = BitConverter.ToInt64(hdr, 0x18);
         long dataOff = BitConverter.ToInt64(hdr, 0x20);
         long rounded = BitConverter.ToInt64(hdr, 0x28);
@@ -227,13 +234,15 @@ public static class PkgValidator
         if (dataOff < PfsFormat.PfscDataOffset || dataOff % PfsFormat.BlockSize != 0)
             throw new ValidationFailure("pfsc", "header", "0x20",
                 $"dataOffset 0x{dataOff:X} must be block-aligned at or after {PfsFormat.PfscDataOffset:X}");
-        if (tableOff < 0x30 || tableOff + 8 > pfscLen)
+        if (tableOff < 0x30 || tableOff > pfscLen - 8)
             throw new ValidationFailure("pfsc", "header", "0x18", "table offset outside file");
         if (rounded <= 0 || rounded % PfsFormat.BlockSize != 0)
             throw new ValidationFailure("pfsc", "header", "0x28",
                 $"rounded size {rounded} not a positive multiple of block size");
 
-        int blockCount = (int)((rounded + PfsFormat.BlockSize - 1) / PfsFormat.BlockSize);
+        if (rounded / PfsFormat.BlockSize >= Array.MaxLength / PfsFormat.PfscTableEntrySize)
+            throw new ValidationFailure("pfsc", "header", "0x28", "block table exceeds array limit");
+        int blockCount = (int)(rounded / PfsFormat.BlockSize);
         long prev = -1;
         long tableEnd = tableOff + (blockCount + 1) * PfsFormat.PfscTableEntrySize;
         if (tableEnd > dataOff)
@@ -247,6 +256,8 @@ public static class PkgValidator
             pfsc.Position = tableOff + i * PfsFormat.PfscTableEntrySize;
             pfsc.ReadExactly(entry, 0, 8);
             long v = BitConverter.ToInt64(entry, 0);
+            if (v < dataOff || v > pfscLen || (i > 0 && v - prev > PfsFormat.BlockSize))
+                throw new ValidationFailure("pfsc", "table", $"entry {i}", "invalid block range");
             if (v < prev)
                 throw new ValidationFailure("pfsc", "table", $"entry {i}",
                     $"table not monotonic ({v} < {prev})");
@@ -456,6 +467,29 @@ public static class PkgValidator
         }
         throw new ValidationFailure("sigs", what, offset,
             $"stored {Convert.ToHexString(stored)} != computed {Convert.ToHexString(calc)}");
+    }
+
+    private static void ValidatePlayGo(PkgReader reader, long size, long innerSize)
+    {
+        try
+        {
+            long start = checked((long)reader.Header.PfsImageOffset);
+            long length = checked((long)reader.Header.PfsImageSize);
+            var map = reader.Entries.SingleOrDefault(e => e.Id == PkgEntryIds.PlaygoChunkDat);
+            var sha = reader.Entries.SingleOrDefault(e => e.Id == PkgEntryIds.PlaygoChunkSha);
+            if (start != size - length || map == null || sha == null ||
+                map.DataSize > 16 * 1024 * 1024 || sha.DataSize != SingleChunkPlayGo.TableSize(size) ||
+                (long)map.DataOffset + map.DataSize > start || (long)sha.DataOffset + sha.DataSize > start)
+                throw new InvalidDataException("Missing or invalid PlayGo entries or package size.");
+            SingleChunkPlayGo.CheckMap(ReadEntryBytes(reader, map.Id), size, innerSize, update: false);
+            using var pkg = File.OpenRead(reader.PkgPath);
+            pkg.Position = start;
+            SingleChunkPlayGo.Process(pkg, start, length, ReadEntryBytes(reader, sha.Id), update: false);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new ValidationFailure("4", "PlayGo", "0x1001/0x1002", ex.Message);
+        }
     }
 
     private static byte[] ReadEntryBytes(PkgReader reader, uint id)

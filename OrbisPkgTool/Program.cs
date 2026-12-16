@@ -55,7 +55,7 @@ try
             break;
         case "validate":
             var vp = ParseOptions(cmdArgs, out _);
-            RunValidate(vp.Pkg, vp.Passcode, cmdArgs.Contains("--fake-tolerant"));
+            RunValidate(vp.Pkg, vp.Passcode, cmdArgs.Contains("--fake-tolerant"), cmdArgs.Contains("--playgo"));
             break;
         case "entries":
             RunEntries(ParseOptions(cmdArgs, out _).Pkg);
@@ -1097,6 +1097,7 @@ static void RunRepack(string[] args)
         // ── 5. Build ────────────────────────────────────────────
         Console.WriteLine("[4/5] Building PKG (pure C#)...");
         var buildArgs = new List<string> { gp4Path, image0Dir, "--out", outFile, "--passcode", passcode };
+        if (args.Contains("--refresh-playgo")) buildArgs.Add("--refresh-playgo");
         if (pfscMode != "store") { buildArgs.Add("--pfsc-mode"); buildArgs.Add(pfscMode); }
         if (workers != 1)        { buildArgs.Add("--workers");    buildArgs.Add(workers.ToString()); }
         if (origContentType != 0)  { buildArgs.Add("--content-type"); buildArgs.Add($"0x{origContentType:X}"); }
@@ -1362,8 +1363,26 @@ static void RunPfscProfile(string[] args)
 static void RunPfsCompare(string[] args)
 {
     if (args.Length < 2) { Console.Error.WriteLine("usage: pfscompare <our.pfs> <orbis.pfs>"); return; }
-    byte[] ours = File.ReadAllBytes(args[0]), orbis = File.ReadAllBytes(args[1]);
-    int minLen = Math.Min(ours.Length, orbis.Length);
+    const int block = (int)OrbisPkgTool.Pfs.PfsFormat.BlockSize;
+    const int perBlock = OrbisPkgTool.Pfs.PfsFormat.D32InodesPerBlock;
+    using var left = File.OpenRead(args[0]);
+    using var right = File.OpenRead(args[1]);
+    static void ReadPage(FileStream file, long index, byte[] buffer)
+    {
+        if (index < 0 || index >= file.Length / block)
+            throw new InvalidDataException($"PFS block {index} outside {file.Name}");
+        file.Position = checked(index * block);
+        file.ReadExactly(buffer);
+    }
+    static byte[] Page(FileStream file, long index)
+    {
+        var data = new byte[block];
+        ReadPage(file, index, data);
+        return data;
+    }
+    var ours = Page(left, 0);
+    var orbis = Page(right, 0);
+    long minLen = Math.Min(left.Length, right.Length);
     var h = Console.Out;
 
     // --- Header fields (LE) ---
@@ -1387,117 +1406,124 @@ static void RunPfsCompare(string[] args)
 
     // --- Inode table (block 1, D32: 0xA8 each) ---
     h.WriteLine("\n=== INODE TABLE (D32, 0xA8 each, block 1 at offset 0x10000) ===");
-    long inoOff = 0x10000;
     long ourNd = BitConverter.ToInt64(ours, 0x30);
     long orbNd = BitConverter.ToInt64(orbis, 0x30);
     long maxNd = Math.Min(ourNd, orbNd);
+    if (maxNd < 3 || ourNd > (left.Length / block - 1) * perBlock ||
+        orbNd > (right.Length / block - 1) * perBlock)
+        throw new InvalidDataException("Invalid D32 inode count.");
+    var leftUsage = new Dictionary<long, long>();
+    var rightUsage = new Dictionary<long, long>();
     for (long i = 0; i < maxNd; i++)
     {
-        long o = inoOff + i * 0xA8;
-        if (o + 0xA8 > minLen) break;
+        if (i % perBlock == 0)
+        {
+            ReadPage(left, 1 + i / perBlock, ours);
+            ReadPage(right, 1 + i / perBlock, orbis);
+        }
+        int o = (int)(i % perBlock) * 0xA8;
         h.WriteLine($"\n  --- Inode {i} ---");
         h.WriteLine($"  {"Field",-14} {"Ours",-22} {"Orbis",-22}");
-        ushort om = BitConverter.ToUInt16(ours,(int)o), rm = BitConverter.ToUInt16(orbis,(int)o);
-        ushort onk = BitConverter.ToUInt16(ours,(int)o+2), rnk = BitConverter.ToUInt16(orbis,(int)o+2);
-        uint ofl = BitConverter.ToUInt32(ours,(int)o+4), rfl = BitConverter.ToUInt32(orbis,(int)o+4);
-        long osz = BitConverter.ToInt64(ours,(int)o+8), rsz = BitConverter.ToInt64(orbis,(int)o+8);
-        uint obl = BitConverter.ToUInt32(ours,(int)o+0x60), rbl = BitConverter.ToUInt32(orbis,(int)o+0x60);
-        int odb0 = BitConverter.ToInt32(ours,(int)o+0x64), rdb0 = BitConverter.ToInt32(orbis,(int)o+0x64);
-        h.WriteLine($"  {"mode",-14} 0x{om:X4},22 0x{rm:X4},22 {(om==rm?"SAME":"DIFF")}");
+        ushort om = BitConverter.ToUInt16(ours,o), rm = BitConverter.ToUInt16(orbis,o);
+        ushort onk = BitConverter.ToUInt16(ours,o+2), rnk = BitConverter.ToUInt16(orbis,o+2);
+        uint ofl = BitConverter.ToUInt32(ours,o+4), rfl = BitConverter.ToUInt32(orbis,o+4);
+        long osz = BitConverter.ToInt64(ours,o+8), rsz = BitConverter.ToInt64(orbis,o+8);
+        uint obl = BitConverter.ToUInt32(ours,o+0x60), rbl = BitConverter.ToUInt32(orbis,o+0x60);
+        int odb0 = BitConverter.ToInt32(ours,o+0x64), rdb0 = BitConverter.ToInt32(orbis,o+0x64);
+        leftUsage.TryAdd(odb0, i);
+        rightUsage.TryAdd(rdb0, i);
+        h.WriteLine($"  {"mode",-14} {"0x" + om.ToString("X4"),22} {"0x" + rm.ToString("X4"),22} {(om==rm?"SAME":"DIFF")}");
         h.WriteLine($"  {"nlink",-14} {onk,22} {rnk,22} {(onk==rnk?"SAME":"DIFF")}");
-        h.WriteLine($"  {"flags",-14} 0x{ofl:X8},22 0x{rfl:X8},22 {(ofl==rfl?"SAME":"DIFF")}");
+        h.WriteLine($"  {"flags",-14} {"0x" + ofl.ToString("X8"),22} {"0x" + rfl.ToString("X8"),22} {(ofl==rfl?"SAME":"DIFF")}");
         h.WriteLine($"  {"size",-14} {osz,22} {rsz,22} {(osz==rsz?"SAME":"DIFF")}");
         h.WriteLine($"  {"blocks",-14} {obl,22} {rbl,22} {(obl==rbl?"SAME":"DIFF")}");
         h.WriteLine($"  {"db0",-14} {odb0,22} {rdb0,22} {(odb0==rdb0?"SAME":"DIFF")}");
         // Raw bytes
-        bool same = ours.AsSpan((int)o, 0xA8).SequenceEqual(orbis.AsSpan((int)o, 0xA8));
+        bool same = ours.AsSpan(o, 0xA8).SequenceEqual(orbis.AsSpan(o, 0xA8));
         h.WriteLine($"  raw 0xA8 bytes: {(same?"SAME":"DIFF")}");
         if (!same) {
             for (int b=0; b<0xA8; b+=8) {
-                string ohex = Convert.ToHexString(ours.AsSpan((int)o+b,Math.Min(8,(int)(0xA8-b))));
-                string rhex = Convert.ToHexString(orbis.AsSpan((int)o+b,Math.Min(8,(int)(0xA8-b))));
+                string ohex = Convert.ToHexString(ours.AsSpan(o+b,Math.Min(8,(int)(0xA8-b))));
+                string rhex = Convert.ToHexString(orbis.AsSpan(o+b,Math.Min(8,(int)(0xA8-b))));
                 if (ohex!=rhex) h.WriteLine($"    +{b:X2}: ours={ohex} orbis={rhex}");
             }
         }
     }
 
-    // --- Dirent blocks: superroot (ino0.db0), uroot (ino2.db0) ---
+    void DumpMetadata(FileStream file, string label, bool raw)
+    {
+        byte[] inodes = Page(file, 1);
+        int Db0(int index) => BitConverter.ToInt32(inodes, index * 0xA8 + 0x64);
+        foreach (int index in new[] { 0, 2 })
+        {
+            int number = Db0(index);
+            var dir = Page(file, number);
+            h.WriteLine($"  --- {label} {(index == 0 ? "superroot" : "uroot")} (block {number}) ---");
+            for (int off = 0; off <= block - 16;)
+            {
+                uint ino = BitConverter.ToUInt32(dir, off);
+                int type = BitConverter.ToInt32(dir, off + 4);
+                int nlen = BitConverter.ToInt32(dir, off + 8);
+                int size = BitConverter.ToInt32(dir, off + 12);
+                if (ino == 0 && type == 0) break;
+                if (size < 16 || size > block - off || nlen < 0 || nlen > size - 16)
+                    throw new InvalidDataException($"Invalid directory record at block {number}+{off}");
+                string name = System.Text.Encoding.UTF8.GetString(dir, off + 16, nlen).TrimEnd('\0');
+                h.WriteLine($"    +{off:X4}: ino={ino} type={type} nlen={nlen} esiz={size} name=[{name}]");
+                off += size;
+            }
+            if (raw && index == 2)
+                for (int i = 0; i < 128; i += 32)
+                    h.WriteLine($"    +{i:X2}: {Convert.ToHexString(dir.AsSpan(i, 32))}");
+        }
+        h.WriteLine($"  {label} FLAT PATH TABLE (block {Db0(1)})");
+        long length = BitConverter.ToInt64(inodes, 0xA8 + 8);
+        if (length == 0) return;
+        byte[] fpt = Page(file, Db0(1));
+        for (int i = 0; i + 8 <= Math.Min(512L, length); i += 8)
+            h.WriteLine($"    [{i / 8,2}] hash=0x{BitConverter.ToUInt32(fpt, i):X8} ino={BitConverter.ToUInt32(fpt, i + 4)}");
+    }
     h.WriteLine("\n=== DIRENT BLOCKS ===");
-    void DumpDirents(byte[] pfs, string label, int blockNum) {
-        h.WriteLine($"\n  --- {label} (block {blockNum}) ---");
-        int bOff = blockNum * 0x10000;
-        if (bOff + 0x10000 > pfs.Length) return;
-        int off = 0;
-        while (off + 16 <= 0x10000) {
-            uint ino = BitConverter.ToUInt32(pfs, bOff+off);
-            int type = BitConverter.ToInt32(pfs, bOff+off+4);
-            int nlen = BitConverter.ToInt32(pfs, bOff+off+8);
-            int esiz = BitConverter.ToInt32(pfs, bOff+off+12);
-            if (esiz < 16 || ino == 0 && type == 0) break;
-            string name = System.Text.Encoding.ASCII.GetString(pfs, bOff+off+16, Math.Min(nlen, esiz-16)).TrimEnd('\0');
-            h.WriteLine($"    +{off:X4}: ino={ino} type={type} nlen={nlen} esiz={esiz} name=[{name}]");
-            if (esiz <= 0) break;
-            off += esiz;
-            if (off >= 0x10000) break;
-        }
-    }
-    // Find inode2's db0 block for uroot in our PFS (inode 0=superroot at 0, 1=FPT at 1, 2=uroot at 2)
-    int GetDb0(byte[] pfs, int inoIdx) { return BitConverter.ToInt32(pfs, (int)(0x10000 + inoIdx*0xA8 + 0x64)); }
-    DumpDirents(ours, "OUR superroot", GetDb0(ours, 0));
-    DumpDirents(ours, "OUR uroot", GetDb0(ours, 2));
-    DumpDirents(orbis, "ORB superroot", GetDb0(orbis, 0));
-    DumpDirents(orbis, "ORB uroot", GetDb0(orbis, 2));
-    // Also dump uroot raw bytes for orbis
-    int orbUroot = GetDb0(orbis, 2);
-    h.WriteLine($"\n  ORB uroot block {orbUroot} raw[0..127]:");
-    for (int i=0;i<128;i+=32) h.WriteLine($"    +{i:X2}: {Convert.ToHexString(orbis.AsSpan(orbUroot*0x10000+i,Math.Min(32,0x10000-i)))}");
+    DumpMetadata(left, "OUR", false);
+    DumpMetadata(right, "ORB", true);
 
-    // --- FPT ---
-    h.WriteLine("\n=== FLAT PATH TABLE (block 3) ===");
-    void DumpFpt(byte[] pfs, string label) {
-        h.WriteLine($"  {label}:");
-        // FPT is ino1's db0 block
-        int fptBlock = GetDb0(pfs, 1);
-        int fptOff = fptBlock * 0x10000;
-        if (fptOff + 64 > pfs.Length) return;
-        // FPT size from ino[1].size
-        long fptSize = BitConverter.ToInt64(pfs, (int)(0x10000 + 1*0xA8 + 8));
-        for (long i = 0; i < fptSize && i < 512; i += 8) {
-            uint hash = BitConverter.ToUInt32(pfs, fptOff+(int)i);
-            uint ino = BitConverter.ToUInt32(pfs, fptOff+(int)i+4);
-            h.WriteLine($"    [{i/8,2}] hash=0x{hash:X8} ino={ino}");
-        }
-    }
-    DumpFpt(ours, "OUR");
-    DumpFpt(orbis, "ORB");
-
-    // --- Block map ---
     h.WriteLine("\n=== BLOCK MAP ===");
-    long ourNb = BitConverter.ToInt64(ours, 0x38); // ndblock at 0x38
-    long orbNb = BitConverter.ToInt64(orbis, 0x38);
     h.WriteLine($"{"Block",6} {"OUR purpose",-30} {"ORB purpose",-30}");
-    for (long b = 0; b < Math.Max(ourNb, orbNb); b++) {
-        string ourUse = b switch { 0 => "Header", 1 => "Inodes", _ => "" };
-        string orbUse = b switch { 0 => "Header", 1 => "Inodes", _ => "" };
-        for (int io=0; io<maxNd; io++) {
-            if (GetDb0(ours,io)==b && ourUse=="") ourUse=$"ino[{io}] data";
-            if (GetDb0(orbis,io)==b && orbUse=="") orbUse=$"ino[{io}] data";
+    if (left.Length % block != 0 || right.Length % block != 0)
+        throw new InvalidDataException("Partial PFS block.");
+    static string Describe(long index, byte[] data, Dictionary<long, long> usage) => index switch
+    {
+        0 => "Header",
+        1 => "Inodes",
+        _ when usage.TryGetValue(index, out var inode) => $"ino[{inode}] data",
+        _ => data.AsSpan().IndexOfAnyExcept((byte)0) < 0 ? "empty" : "?data"
+    };
+    string? difference = null;
+    for (long i = 0; i < Math.Max(left.Length, right.Length) / block; i++)
+    {
+        bool haveLeft = i < left.Length / block, haveRight = i < right.Length / block;
+        if (haveLeft) ReadPage(left, i, ours);
+        if (haveRight) ReadPage(right, i, orbis);
+        string l = haveLeft ? Describe(i, ours, leftUsage) : "absent";
+        string r = haveRight ? Describe(i, orbis, rightUsage) : "absent";
+        h.WriteLine($"{i,6} {l,-30} {r,-30}");
+        if (difference != null || !haveLeft || !haveRight || ours.AsSpan().SequenceEqual(orbis)) continue;
+        int j = 0;
+        while (ours[j] == orbis[j]) j++;
+        long at = i * block + j;
+        string Context(FileStream file)
+        {
+            long start = Math.Max(0, at - 8);
+            file.Position = start;
+            var bytes = new byte[Math.Min(32, file.Length - start)];
+            file.ReadExactly(bytes);
+            return Convert.ToHexString(bytes);
         }
-        if (ourUse=="") { bool allZ=true; for(long j=b*0x10000;j<Math.Min(ours.Length,(b+1)*0x10000);j++) if(ours[j]!=0){allZ=false;break;} ourUse=allZ?"empty":"?data"; }
-        if (orbUse=="") { bool allZ=true; for(long j=b*0x10000;j<Math.Min(orbis.Length,(b+1)*0x10000);j++) if(orbis[j]!=0){allZ=false;break;} orbUse=allZ?"empty":"?data"; }
-        h.WriteLine($"{b,6} {ourUse,-30} {orbUse,-30}");
+        difference = $"offset 0x{at:X} (block {i}+{j:X}): ours=0x{ours[j]:X2} orbis=0x{orbis[j]:X2}" +
+            $"\n  context ours: {Context(left)}\n  context orbis: {Context(right)}";
     }
-
-    // --- First byte diff ---
     h.WriteLine("\n=== FIRST BYTE DIFFERENCE ===");
-    for (int i = 0; i < minLen; i++) {
-        if (ours[i] != orbis[i]) {
-            h.WriteLine($"  offset 0x{i:X} (block {i/0x10000}+{i%0x10000:X}): ours=0x{ours[i]:X2} orbis=0x{orbis[i]:X2}");
-            h.WriteLine($"  context ours[{-Math.Max(0,i-8)}..{i+16}]: {Convert.ToHexString(ours.AsSpan(Math.Max(0,i-8),Math.Min(32,ours.Length-Math.Max(0,i-8))))}");
-            h.WriteLine($"  context orbis[{-Math.Max(0,i-8)}..{i+16}]: {Convert.ToHexString(orbis.AsSpan(Math.Max(0,i-8),Math.Min(32,orbis.Length-Math.Max(0,i-8))))}");
-            break;
-        }
-    }
+    h.WriteLine(difference ?? (left.Length == right.Length ? "Identical" : $"offset 0x{minLen:X} (EOF)"));
 }
 
 /// <summary>Extracts the raw decompressed inner PFS from a PKG (uses PkgReader.ExtractRawInnerPfs).</summary>
@@ -1646,6 +1672,7 @@ static void RunPkgBuild(string[] args)
         args = args[1..];
     string? gp4 = null, folder = null, outFile = null, passcode = OrbisPkgTool.Pkg.PkgBuilder.DefaultPasscode;
     bool validate = false;
+    string? pfscInput = null;
     string pfscMode = "compressed";
     string? manifest = null;
     int workers = 1;
@@ -1657,6 +1684,11 @@ static void RunPkgBuild(string[] args)
             case "--passcode" when i + 1 < args.Length: passcode = args[++i]; break;
             case "--out" when i + 1 < args.Length: outFile = args[++i]; break;
             case "--validate": validate = true; break;
+            case "--pfsc-input":
+                if (++i >= args.Length || args[i].StartsWith('-') || pfscInput != null)
+                    throw new ArgumentException("Expected one PFSC input path.");
+                pfscInput = args[i];
+                break;
             case "--pfsc-mode" when i + 1 < args.Length: pfscMode = args[++i]; break;
             case "--manifest" when i + 1 < args.Length: manifest = args[++i]; break;
             case "--workers" when i + 1 < args.Length && int.TryParse(args[i + 1], out int w) && w >= 0:
@@ -1683,6 +1715,8 @@ static void RunPkgBuild(string[] args)
         Environment.ExitCode = 2;
         return;
     }
+    if (pfscInput != null && (outFile == null || args.Contains("--pfsc-mode") || args.Contains("--workers")))
+        throw new ArgumentException("Use --pfsc-input with an explicit --out and no compression settings.");
     folder ??= Path.GetDirectoryName(Path.GetFullPath(gp4)) ?? ".";
     outFile ??= Path.ChangeExtension(Path.GetFileName(gp4), ".pkg");
     try
@@ -1692,6 +1726,8 @@ static void RunPkgBuild(string[] args)
         Console.CancelKeyPress += (s, e) => { e.Cancel = true; cts.Cancel(); };
         var options = new OrbisPkgTool.Pkg.BuildOptions
         {
+            PfscInput = pfscInput,
+            RefreshPlayGo = args.Contains("--refresh-playgo"),
             Passcode = passcode,
             PfscMode = pfscMode.Equals("compressed", StringComparison.OrdinalIgnoreCase)
                 ? OrbisPkgTool.Pkg.PfscMode.Compressed : OrbisPkgTool.Pkg.PfscMode.Store,
@@ -1716,7 +1752,9 @@ static void RunPkgBuild(string[] args)
         Console.WriteLine();
         long size = new FileInfo(outFile).Length;
         Console.WriteLine($"Built {outFile} ({size / 1024.0 / 1024.0:F1} MB) in {sw.Elapsed.TotalSeconds:F1} s");
-        if (validate)
+        if (options.CheckPlayGo)
+            Console.WriteLine("PlayGo validation: PASS");
+        else if (validate)
             RunValidate(outFile, passcode);
     }
     catch (OperationCanceledException)
@@ -1787,9 +1825,9 @@ static uint ParseHexU32(string s)
 }
 
 /// <summary>Structured 8-stage validation of a built PKG ("validate" / "--validate").</summary>
-static void RunValidate(string pkgPath, string passcode, bool fakeTolerant = false)
+static void RunValidate(string pkgPath, string passcode, bool fakeTolerant = false, bool playGo = false)
 {
-    var options = new OrbisPkgTool.Pkg.ValidationOptions { FakeTolerant = fakeTolerant };
+    var options = new OrbisPkgTool.Pkg.ValidationOptions { FakeTolerant = fakeTolerant, CheckPlayGo = playGo };
     var warnings = new System.Collections.Generic.List<OrbisPkgTool.Pkg.ValidationWarning>();
     try
     {
@@ -2196,7 +2234,7 @@ static void RunDumpPfsc(string pkgPath, string outPath)
     raw.CopyTo(ofs);
     Console.WriteLine($"PFSC saved: {outPath} ({raw.Length} bytes)");
     // header fields
-    var hb = new byte[0x30]; raw.Position = 0; raw.Read(hb, 0, 0x30);
+    var hb = new byte[0x30]; raw.Position = 0; raw.ReadExactly(hb);
     Console.WriteLine($"magic={System.Text.Encoding.ASCII.GetString(hb,0,4)} unk4={BitConverter.ToUInt32(hb,4)} unk8={BitConverter.ToUInt32(hb,8)} blockSz={BitConverter.ToUInt32(hb,0xC)} blockSz2={BitConverter.ToUInt64(hb,0x10)} tableOff={BitConverter.ToUInt64(hb,0x18)} dataOff={BitConverter.ToUInt64(hb,0x20)} rounded={BitConverter.ToUInt64(hb,0x28)}");
 }
 
@@ -3260,6 +3298,7 @@ validate : Deep 8-stage structural check of a PKG (recommended)
 
   Options:
     --passcode <code>      32-char passcode (default: the fake-PKG passcode)
+    --playgo               require single-chunk map sizes and block checksums
     --fake-tolerant        treat all-zero digests/signatures (common in scene
                            FPKGs) as warnings instead of failures;
                            non-zero mismatches still fail
@@ -3292,6 +3331,8 @@ build : Build a PKG from a GP4 project
   Options:
     --out <out.pkg>           output file (default: <project>.pkg)
     --passcode <code>         32-char passcode (default: the fake-PKG passcode)
+    --refresh-playgo          rebuild and check single-chunk PlayGo metadata
+    --pfsc-input <path>       use a prebuilt PFSC with --out (implies refresh)
     --pfsc-mode <mode>        compressed (default) | store (no compression)
     --workers <n>             1 (default) for serial, 0 = all cores;
                               parallel build is byte-identical
@@ -3356,6 +3397,7 @@ repack : Extract a PKG and rebuild it, in one command
     --out <out.pkg>        output file (default: work-dir\<pkg>_rebuilt.pkg)
     --passcode <code>      32-char passcode (default: the fake-PKG passcode)
     --validate             run the 8-stage check on the result
+    --refresh-playgo       rebuild and check single-chunk PlayGo metadata
     --pfsc-mode <mode>     compressed (default) | store
     --workers <n>          1 (default) for serial, 0 = all cores
     --title <name>         override the game title

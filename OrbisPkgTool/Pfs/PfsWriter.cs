@@ -684,7 +684,7 @@ public static class PfsWriter
             long blk = s / 16;
             if (blk == emptyBlock) continue; // empty block stays plaintext
             output.Position = s * XtsSectorSize;
-            output.Read(sector, 0, XtsSectorSize);
+            output.ReadExactly(sector, 0, XtsSectorSize);
             PfsReader.XtsEncryptSector(sector, 0, (ulong)s, xts.DataEncryptor, xts.TweakEncryptor);
             output.Position = s * XtsSectorSize;
             output.Write(sector, 0, XtsSectorSize);

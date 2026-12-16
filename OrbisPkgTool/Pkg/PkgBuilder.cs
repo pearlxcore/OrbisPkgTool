@@ -34,6 +34,28 @@ public static class PkgBuilder
         string passcode = options.Passcode;
         var project = Gp4Project.Parse(File.ReadAllText(gp4Path));
 
+        if (options.CheckPlayGo && project.VolumeType != VolumeType.PkgPs4App)
+            throw new NotSupportedException("PlayGo refresh supports base applications only.");
+        if (options.PfscInput != null)
+        {
+            if (File.Exists(outputPath) || options.ManifestPath != null ||
+                options.PfscProfile != null || options.PfscMode != PfscMode.Compressed)
+                throw new ArgumentException("PFSC import requires a new output and no manifest or compression options.");
+            var metadata = new List<(string Path, byte[] Data)>();
+            AddMissingSc0FromFolder(projectFolder, metadata);
+            if (metadata.GroupBy(x => ResolveSc0EntryId(x.Path)).Any(group => group.Count() > 1))
+                throw new InvalidDataException("Duplicate Sc0 entry ID in the metadata directory.");
+            var param = metadata.SingleOrDefault(x => x.Path == "param.sfo").Data
+                ?? throw new InvalidDataException("Missing sce_sys/param.sfo.");
+            var sfo = ParamSfo.Parse(param);
+            if (project.ContentId.Length != 36 || sfo.GetString("CONTENT_ID") != project.ContentId ||
+                sfo.GetString("TITLE_ID") != project.ContentId.Substring(7, 9) ||
+                (project.TitleId.Length != 0 && sfo.GetString("TITLE_ID") != project.TitleId))
+                throw new InvalidDataException("GP4 and param.sfo identifiers disagree.");
+            BuildLarge(project, [], metadata, DeriveKeys(project.ContentId, passcode), passcode, outputPath, options);
+            return;
+        }
+
         // Separate Image0 (inner PFS) from Sc0 (PKG entries) based on source path.
         // Source files are collected as DISK-BACKED DESCRIPTORS (path + length)
         // — file contents are never preloaded, so a 30 GB game cannot exhaust
@@ -120,12 +142,11 @@ public static class PkgBuilder
         // orbis adds icon0.dds/pic0.dds/pic1.dds/save_data.png this way.)
         AddMissingSc0FromFolder(projectFolder, sc0Files);
 
-        var dk = new byte[7][];
-        for (uint i = 0; i < 7; i++) dk[i] = PkgCrypto.DeriveKey(project.ContentId, passcode, i);
+        var dk = DeriveKeys(project.ContentId, passcode);
 
-        // Large games: stream everything through temp files (byte[] limited to 2GB).
+        // PlayGo refresh shares the streaming assembler, including for small builds.
         // The decision now happens on FILE LENGTHS before any content is loaded.
-        if (totalSize > PfsFormat.StreamingThreshold)
+        if (options.CheckPlayGo || totalSize > PfsFormat.StreamingThreshold)
         {
             BuildLarge(project, pfsFiles, sc0Files, dk, passcode, outputPath, options);
             return;
@@ -221,6 +242,13 @@ public static class PkgBuilder
         return disabledCount > 0 ? result : null;
     }
 
+    private static byte[][] DeriveKeys(string contentId, string passcode)
+    {
+        var dk = new byte[7][];
+        for (uint i = 0; i < 7; i++) dk[i] = PkgCrypto.DeriveKey(contentId, passcode, i);
+        return dk;
+    }
+
     /// <summary>Streams the build through temp files for games whose inner PFS exceeds 2 GB.</summary>
     private static void BuildLarge(Gp4Project project, List<PfsSourceFile> pfsFiles,
         List<(string Path, byte[] Data)> sc0Files, byte[][] dk, string passcode, string outputPath,
@@ -250,11 +278,34 @@ public static class PkgBuilder
         // the old 3.45x worst-case estimate.
         long requiredTemp = (long)((estInner + 2 * estCompressed) * 1.15) + 256L * 1024 * 1024;
         long requiredOutput = estCompressed + estInner / 4 + 256L * 1024 * 1024;
+        using var imported = options.PfscInput == null ? null : File.OpenRead(options.PfscInput);
+        long importedSize = 0;
+        if (imported != null)
+        {
+            PkgValidator.ValidatePfsc(imported);
+            imported.Position = 0;
+            byte[] header = new byte[PFSCHeader.HeaderSize];
+            imported.ReadExactly(header);
+            importedSize = checked((long)PFSCHeader.Read(header).RoundedFileSize);
+            imported.Position = 0;
+            requiredOutput = checked(imported.Length + imported.Length / 10 + 256L * 1024 * 1024);
+            requiredTemp = Math.Max(requiredOutput, importedSize);
+        }
         string tempBase = string.IsNullOrWhiteSpace(options.TempDirectory)
             ? Path.GetTempPath()
             : options.TempDirectory;
-        string tempRoot = Path.GetPathRoot(Path.GetFullPath(tempBase)) ?? ".";
-        string outRoot = Path.GetPathRoot(Path.GetFullPath(outputPath)) ?? ".";
+        // A Unix path can be on a separate mount even when its path root is "/".
+        static string Volume(string directory)
+        {
+            string full = Path.GetFullPath(directory);
+            if (OperatingSystem.IsWindows()) return Path.GetPathRoot(full)!;
+            string path = Path.TrimEndingDirectorySeparator(full) + "/";
+            return DriveInfo.GetDrives().Select(d => d.Name)
+                .Where(n => path.StartsWith(n.TrimEnd('/') + "/", StringComparison.Ordinal))
+                .OrderByDescending(n => n.Length).FirstOrDefault() ?? "/";
+        }
+        string tempRoot = Volume(tempBase);
+        string outRoot = Volume(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
         if (!options.SkipDiskSpaceCheck)
         {
             if (string.Equals(tempRoot, outRoot, StringComparison.OrdinalIgnoreCase))
@@ -293,51 +344,75 @@ public static class PkgBuilder
         string outerPath = Path.Combine(tmpDir, "outer.pfs");
         try
         {
-            // 1. Inner PFS → file
-            PfsBuildResult innerAlloc;
-            using (var innerFs = new FileStream(innerPath, FileMode.Create, FileAccess.ReadWrite))
-                innerAlloc = PfsWriter.BuildInnerPfsToStream(pfsFiles, 0, innerFs, ct,
-                    (done, total) => options.Progress?.Invoke(BuildStage.InnerPfs, done, total));
-            long innerSize = new FileInfo(innerPath).Length;
-            options.Progress?.Invoke(BuildStage.InnerPfs, innerSize, innerSize);
+            long innerSize = importedSize;
+            if (imported == null)
+            {
+                // 1. Inner PFS → file
+                PfsBuildResult innerAlloc;
+                using (var innerFs = new FileStream(innerPath, FileMode.Create, FileAccess.ReadWrite))
+                    innerAlloc = PfsWriter.BuildInnerPfsToStream(pfsFiles, 0, innerFs, ct,
+                        (done, total) => options.Progress?.Invoke(BuildStage.InnerPfs, done, total));
+                innerSize = new FileInfo(innerPath).Length;
+                options.Progress?.Invoke(BuildStage.InnerPfs, innerSize, innerSize);
 
-            // 2. PFSC → file (per-file compression policy applies here too)
-            var rawBlocks = BuildPolicyRawBlocks(innerAlloc, project, options, out int disabledCount);
-            if (disabledCount > 0 && !options.Quiet)
-                Console.Error.WriteLine($"[pfsc] {disabledCount} file(s) stored raw (pfs_compression=disable)");
-            using (var innerIn = new FileStream(innerPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var pfscFs = new FileStream(pfscPath, FileMode.Create, FileAccess.ReadWrite))
-                PFSCWriter.BuildToStream(innerIn, pfscFs,
-                    storeAllRaw: options.PfscMode != PfscMode.Compressed, ct,
-                    (done, total) => options.Progress?.Invoke(BuildStage.Pfsc, done, total),
-                    rawBlocks: options.PfscMode == PfscMode.Compressed ? rawBlocks : null,
-                    workers: options.Workers);
+                // 2. PFSC → file (per-file compression policy applies here too)
+                var rawBlocks = BuildPolicyRawBlocks(innerAlloc, project, options, out int disabledCount);
+                if (disabledCount > 0 && !options.Quiet)
+                    Console.Error.WriteLine($"[pfsc] {disabledCount} file(s) stored raw (pfs_compression=disable)");
+                using (var innerIn = new FileStream(innerPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var pfscFs = new FileStream(pfscPath, FileMode.Create, FileAccess.ReadWrite))
+                    PFSCWriter.BuildToStream(innerIn, pfscFs,
+                        storeAllRaw: options.PfscMode != PfscMode.Compressed, ct,
+                        (done, total) => options.Progress?.Invoke(BuildStage.Pfsc, done, total),
+                        rawBlocks: options.PfscMode == PfscMode.Compressed ? rawBlocks : null,
+                        workers: options.Workers);
+            }
 
             // 3. Outer PFS → file (signing + XTS)
             long outerDataStart = 0;
-            using (var pfscIn = new FileStream(pfscPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var generated = imported == null ? File.OpenRead(pfscPath) : null)
             using (var outerFs = new FileStream(outerPath, FileMode.Create, FileAccess.ReadWrite))
-                PfsWriter.BuildOuterPfsToStream(pfscIn, "pfs_image.dat", dk[1], Keys.FakeKeySeed, 0, outerFs,
+                PfsWriter.BuildOuterPfsToStream(imported ?? generated!, "pfs_image.dat", dk[1], Keys.FakeKeySeed, 0, outerFs,
                     out outerDataStart, ct,
                     (done, total) => options.Progress?.Invoke(BuildStage.OuterPfs, done, total));
 
             // 4. Assemble PKG → temp file, then atomically rename.
             //    A crash or exception leaves the final path untouched rather
             //    than a corrupt partial PKG.
-            string tmpOutput = outputPath + ".tmp";
+            string tmpOutput = outputPath + $".{Guid.NewGuid():N}.tmp";
             try
             {
                 AssembleToFile(project, pfsFiles, outerPath, passcode, dk, innerSize, sc0Files, tmpOutput, ct,
                     (done, total) => options.Progress?.Invoke(BuildStage.Assemble, done, total),
                     outerDataStart: outerDataStart, options: options);
-                File.Move(tmpOutput, outputPath, overwrite: true);
+                if (options.CheckPlayGo)
+                {
+                    if (imported != null) File.Delete(outerPath);
+                    PkgValidator.ValidatePkgFile(tmpOutput, passcode, new ValidationOptions
+                    {
+                        CheckPlayGo = true, TempDirectory = options.TempDirectory
+                    });
+                    if (imported != null)
+                    {
+                        using var built = new PkgReader(tmpOutput, passcode);
+                        using var packed = built.OpenRawPfscStream()
+                            ?? throw new InvalidDataException("Missing PFSC after assembly.");
+                        using var buffered = new BufferedStream(packed, 1024 * 1024);
+                        imported.Position = 0;
+                        if (imported.Length != packed.Length ||
+                            !SHA256.HashData(imported).AsSpan().SequenceEqual(SHA256.HashData(buffered)))
+                            throw new InvalidDataException("PFSC round-trip mismatch.");
+                    }
+                }
+                ct.ThrowIfCancellationRequested();
+                File.Move(tmpOutput, outputPath, overwrite: options.PfscInput == null);
             }
             finally
             {
                 try { if (File.Exists(tmpOutput)) File.Delete(tmpOutput); } catch { }
             }
 
-            if (options.Validate)
+            if (options.Validate && !options.CheckPlayGo)
                 PkgValidator.ValidatePkgFile(outputPath, passcode, tempDirectory: options.TempDirectory);
             if (options.ManifestPath != null)
             {
@@ -435,26 +510,30 @@ public static class PkgBuilder
         digestsEntry.Data = new byte[count * 32];
         digestsEntry.DataSize = (uint)digestsEntry.Data.Length;
 
-        uint nextOffset = TableOffset + (uint)(count * 32);
-        foreach (var e in entries)
+        uint nextOffset = PlaceEntries(entries);
+        if (options.CheckPlayGo)
         {
-            switch (e.Id)
+            using var image = File.OpenRead(outerPfsPath);
+            var map = entries.Single(e => e.Id == PkgEntryIds.PlaygoChunkDat);
+            var sha = entries.Single(e => e.Id == PkgEntryIds.PlaygoChunkSha);
+            // The SHA table contributes to its own aligned image offset.
+            sha.Data = [];
+            for (int pass = 0; ; pass++)
             {
-                case PkgEntryIds.EntryKeys: e.DataOffset = 0x2000; e.DataSize = 2048; continue;
-                case PkgEntryIds.ImageKey: e.DataOffset = 0x2800; e.DataSize = 256; continue;
-                case PkgEntryIds.GeneralDigests: e.DataOffset = 0x2900; e.DataSize = 0x180; continue;
-                case PkgEntryIds.Metas: e.DataOffset = TableOffset; e.DataSize = (uint)(count * 32); continue;
-                default:
-                    e.DataOffset = nextOffset;
-                    // Table DataSize = LOGICAL size (verified: the original
-                    // Digimon stores npbind.dat as 532, not 544). Encrypted
-                    // entries occupy the 16-aligned region on disk — the
-                    // offset-advance below aligns it.
-                    e.DataSize = (uint)e.Data.Length;
-                    break;
+                if (pass == 8) throw new InvalidDataException("PlayGo layout did not converge.");
+                nextOffset = PlaceEntries(entries);
+                long start = ImageStart(nextOffset);
+                long size = checked(start + image.Length);
+                int bytes = SingleChunkPlayGo.TableSize(size);
+                if (sha.Data.Length != bytes)
+                {
+                    sha.Data = new byte[bytes];
+                    continue;
+                }
+                SingleChunkPlayGo.CheckMap(map.Data, size, innerPfsSize, update: true);
+                SingleChunkPlayGo.Process(image, start, image.Length, sha.Data, true, ct);
+                break;
             }
-            nextOffset += e.DataSize;
-            if (nextOffset % 16 != 0) nextOffset += 16 - (nextOffset % 16);
         }
 
         var table = new byte[count * 32];
@@ -515,7 +594,7 @@ public static class PkgBuilder
             Buffer.BlockCopy(hash, 0, digestBuf, i * 32, 32);
         }
 
-        long pfsOffset = Math.Max((nextOffset + PfsFormat.PfsImageAlignment - 1) & ~(PfsFormat.PfsImageAlignment - 1), PfsFormat.PfsImageAlignment);
+        long pfsOffset = ImageStart(nextOffset);
         long outerSize = new FileInfo(outerPfsPath).Length;
         long pkgSize = pfsOffset + outerSize;
         const long MinPkgSize = 0x100000;
@@ -971,6 +1050,36 @@ public static class PkgBuilder
 
     // ─── C# PKG assembler ───────────────────────────────────────────
 
+    private static long ImageStart(uint end) =>
+        Math.Max((end + PfsFormat.PfsImageAlignment - 1) & ~(PfsFormat.PfsImageAlignment - 1),
+                 PfsFormat.PfsImageAlignment);
+
+    private static uint PlaceEntries(List<BuildEntry> entries)
+    {
+        int count = entries.Count;
+        uint nextOffset = TableOffset + (uint)(count * 32);
+        foreach (var e in entries)
+        {
+            switch (e.Id)
+            {
+                case PkgEntryIds.EntryKeys: e.DataOffset = 0x2000; e.DataSize = 2048; continue;
+                case PkgEntryIds.ImageKey: e.DataOffset = 0x2800; e.DataSize = 256; continue;
+                case PkgEntryIds.GeneralDigests: e.DataOffset = 0x2900; e.DataSize = 0x180; continue;
+                case PkgEntryIds.Metas: e.DataOffset = TableOffset; e.DataSize = (uint)(count * 32); continue;
+                default:
+                    e.DataOffset = nextOffset;
+                    // Table DataSize = LOGICAL size (verified: the original
+                    // Digimon stores npbind.dat as 532, not 544). Encrypted
+                    // entries occupy the 16-aligned region on disk — the
+                    // offset-advance below aligns it.
+                    e.DataSize = (uint)e.Data.Length;
+                    break;
+            }
+            nextOffset = checked(nextOffset + e.DataSize + 15U) & ~15U;
+        }
+        return nextOffset;
+    }
+
     private sealed class BuildEntry
     {
         public uint Id;
@@ -1091,27 +1200,7 @@ public static class PkgBuilder
         digestsEntry.DataSize = (uint)digestsEntry.Data.Length;
 
         // Assign offsets
-        uint nextOffset = TableOffset + (uint)(count * 32);
-        foreach (var e in entries)
-        {
-            switch (e.Id)
-            {
-                case PkgEntryIds.EntryKeys: e.DataOffset = 0x2000; e.DataSize = 2048; continue;
-                case PkgEntryIds.ImageKey: e.DataOffset = 0x2800; e.DataSize = 256; continue;
-                case PkgEntryIds.GeneralDigests: e.DataOffset = 0x2900; e.DataSize = 0x180; continue;
-                case PkgEntryIds.Metas: e.DataOffset = TableOffset; e.DataSize = (uint)(count * 32); continue;
-                default:
-                    e.DataOffset = nextOffset;
-                    // Table DataSize = LOGICAL size (verified: the original
-                    // Digimon stores npbind.dat as 532, not 544). Encrypted
-                    // entries occupy the 16-aligned region on disk — the
-                    // offset-advance below aligns it.
-                    e.DataSize = (uint)e.Data.Length;
-                    break;
-            }
-            nextOffset += e.DataSize;
-            if (nextOffset % 16 != 0) nextOffset += 16 - (nextOffset % 16);
-        }
+        uint nextOffset = PlaceEntries(entries);
 
         // Build entry table
         var table = new byte[count * 32];
@@ -1179,7 +1268,7 @@ public static class PkgBuilder
         // orbis requires pfs_image_offset aligned to 0x80000 (LibOrbisPkg:
         // body_size = Align(body_offset + bodySize, 0x80000) - body_offset).
         // A misaligned offset makes orbis reject the whole PKG.
-        long pfsOffset = Math.Max((nextOffset + PfsFormat.PfsImageAlignment - 1) & ~(PfsFormat.PfsImageAlignment - 1), PfsFormat.PfsImageAlignment);
+        long pfsOffset = ImageStart(nextOffset);
         long rawSize = pfsOffset + outerPfs.Length;
         const long MinPkgSize = 0x100000;
         const long PkgAlign = 0x8000;

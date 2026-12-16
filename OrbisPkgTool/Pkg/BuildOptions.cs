@@ -30,6 +30,14 @@ public enum BuildStage
 /// </summary>
 public sealed class BuildOptions
 {
+    /// <summary>Regenerate a supported base-app PlayGo map and its checksums.</summary>
+    public bool RefreshPlayGo { get; set; }
+
+    /// <summary>Optional prebuilt pfs_image.dat. Replaces all Image0 file inputs.</summary>
+    public string? PfscInput { get; set; }
+
+    internal bool CheckPlayGo => RefreshPlayGo || PfscInput != null;
+
     public string Passcode { get; set; } = PkgBuilder.DefaultPasscode;
 
     /// <summary>
