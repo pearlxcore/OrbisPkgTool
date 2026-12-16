@@ -202,6 +202,43 @@ OrbisPkgTool.exe pfscprofile rebuilt.pkg --ref original.pkg
 
 The saved profile can be passed to `gp4gen --pfsc-profile`.
 
+## Single-chunk PlayGo and prebuilt PFSC input
+
+These CLI options are opt-in. Use them for a base app with one image, one chunk,
+one microchunk, zero-based extents and an existing playgo-chunk.dat in
+Image0/sce_sys. Keep the matching original metadata together. Unsupported
+layouts fail the check. Multi-chunk authoring, patch packages and disc map
+regeneration are outside the scope of this feature.
+
+```powershell
+OrbisPkgTool.exe build project.gp4 Image0 --refresh-playgo --out refreshed.pkg
+OrbisPkgTool.exe repack original.pkg --refresh-playgo --out repacked.pkg
+OrbisPkgTool.exe build project.gp4 Image0 --pfsc-input pfs_image.dat --out imported.pkg
+OrbisPkgTool.exe validate imported.pkg --playgo
+```
+
+With --refresh-playgo, the streaming builder uses the existing GP4 compression
+policy and rebuilds the two PlayGo ranges and SHA table. The image offset
+depends on the table length, so layout is recalculated before hashing.
+The builder reopens and validates its temporary output before renaming it.
+The standalone --playgo check is strict even with --fake-tolerant.
+
+With --pfsc-input, the entire inner file system comes from the supplied PFSC.
+The GP4 supplies project metadata. The folder supplies recognized Sc0 files
+under sce_sys, including the matching param.sfo. Edits to loose Image0 files
+are ignored. Use a fresh output name and omit --workers, --pfsc-mode and
+--manifest. Import validates the source and compares its SHA-256 with that of
+the embedded PFSC. No recompression takes place. Allow temporary disk space
+for the larger of the outer image and the decompressed inner image, in
+addition to the output and overhead. Validation only checks package structure
+and data consistency. It cannot verify runtime compatibility.
+
+Run the synthetic CLI regression from the repo root after a Release build.
+
+```powershell
+python tests/playgo_roundtrip.py OrbisPkgTool/bin/Release/net10.0-windows/OrbisPkgTool.dll
+```
+
 ## C# API
 
 ```csharp

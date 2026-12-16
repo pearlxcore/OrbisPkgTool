@@ -55,7 +55,7 @@ try
             break;
         case "validate":
             var vp = ParseOptions(cmdArgs, out _);
-            RunValidate(vp.Pkg, vp.Passcode, cmdArgs.Contains("--fake-tolerant"));
+            RunValidate(vp.Pkg, vp.Passcode, cmdArgs.Contains("--fake-tolerant"), cmdArgs.Contains("--playgo"));
             break;
         case "entries":
             RunEntries(ParseOptions(cmdArgs, out _).Pkg);
@@ -1097,6 +1097,7 @@ static void RunRepack(string[] args)
         // ── 5. Build ────────────────────────────────────────────
         Console.WriteLine("[4/5] Building PKG (pure C#)...");
         var buildArgs = new List<string> { gp4Path, image0Dir, "--out", outFile, "--passcode", passcode };
+        if (args.Contains("--refresh-playgo")) buildArgs.Add("--refresh-playgo");
         if (pfscMode != "store") { buildArgs.Add("--pfsc-mode"); buildArgs.Add(pfscMode); }
         if (workers != 1)        { buildArgs.Add("--workers");    buildArgs.Add(workers.ToString()); }
         if (origContentType != 0)  { buildArgs.Add("--content-type"); buildArgs.Add($"0x{origContentType:X}"); }
@@ -1646,6 +1647,7 @@ static void RunPkgBuild(string[] args)
         args = args[1..];
     string? gp4 = null, folder = null, outFile = null, passcode = OrbisPkgTool.Pkg.PkgBuilder.DefaultPasscode;
     bool validate = false;
+    string? pfscInput = null;
     string pfscMode = "compressed";
     string? manifest = null;
     int workers = 1;
@@ -1657,6 +1659,11 @@ static void RunPkgBuild(string[] args)
             case "--passcode" when i + 1 < args.Length: passcode = args[++i]; break;
             case "--out" when i + 1 < args.Length: outFile = args[++i]; break;
             case "--validate": validate = true; break;
+            case "--pfsc-input":
+                if (++i >= args.Length || args[i].StartsWith('-') || pfscInput != null)
+                    throw new ArgumentException("Expected one PFSC input path.");
+                pfscInput = args[i];
+                break;
             case "--pfsc-mode" when i + 1 < args.Length: pfscMode = args[++i]; break;
             case "--manifest" when i + 1 < args.Length: manifest = args[++i]; break;
             case "--workers" when i + 1 < args.Length && int.TryParse(args[i + 1], out int w) && w >= 0:
@@ -1683,6 +1690,8 @@ static void RunPkgBuild(string[] args)
         Environment.ExitCode = 2;
         return;
     }
+    if (pfscInput != null && (outFile == null || args.Contains("--pfsc-mode") || args.Contains("--workers")))
+        throw new ArgumentException("Use --pfsc-input with an explicit --out and no compression settings.");
     folder ??= Path.GetDirectoryName(Path.GetFullPath(gp4)) ?? ".";
     outFile ??= Path.ChangeExtension(Path.GetFileName(gp4), ".pkg");
     try
@@ -1692,6 +1701,8 @@ static void RunPkgBuild(string[] args)
         Console.CancelKeyPress += (s, e) => { e.Cancel = true; cts.Cancel(); };
         var options = new OrbisPkgTool.Pkg.BuildOptions
         {
+            PfscInput = pfscInput,
+            RefreshPlayGo = args.Contains("--refresh-playgo"),
             Passcode = passcode,
             PfscMode = pfscMode.Equals("compressed", StringComparison.OrdinalIgnoreCase)
                 ? OrbisPkgTool.Pkg.PfscMode.Compressed : OrbisPkgTool.Pkg.PfscMode.Store,
@@ -1716,7 +1727,9 @@ static void RunPkgBuild(string[] args)
         Console.WriteLine();
         long size = new FileInfo(outFile).Length;
         Console.WriteLine($"Built {outFile} ({size / 1024.0 / 1024.0:F1} MB) in {sw.Elapsed.TotalSeconds:F1} s");
-        if (validate)
+        if (options.CheckPlayGo)
+            Console.WriteLine("PlayGo validation: PASS");
+        else if (validate)
             RunValidate(outFile, passcode);
     }
     catch (OperationCanceledException)
@@ -1787,9 +1800,9 @@ static uint ParseHexU32(string s)
 }
 
 /// <summary>Structured 8-stage validation of a built PKG ("validate" / "--validate").</summary>
-static void RunValidate(string pkgPath, string passcode, bool fakeTolerant = false)
+static void RunValidate(string pkgPath, string passcode, bool fakeTolerant = false, bool playGo = false)
 {
-    var options = new OrbisPkgTool.Pkg.ValidationOptions { FakeTolerant = fakeTolerant };
+    var options = new OrbisPkgTool.Pkg.ValidationOptions { FakeTolerant = fakeTolerant, CheckPlayGo = playGo };
     var warnings = new System.Collections.Generic.List<OrbisPkgTool.Pkg.ValidationWarning>();
     try
     {
@@ -2196,7 +2209,7 @@ static void RunDumpPfsc(string pkgPath, string outPath)
     raw.CopyTo(ofs);
     Console.WriteLine($"PFSC saved: {outPath} ({raw.Length} bytes)");
     // header fields
-    var hb = new byte[0x30]; raw.Position = 0; raw.Read(hb, 0, 0x30);
+    var hb = new byte[0x30]; raw.Position = 0; raw.ReadExactly(hb);
     Console.WriteLine($"magic={System.Text.Encoding.ASCII.GetString(hb,0,4)} unk4={BitConverter.ToUInt32(hb,4)} unk8={BitConverter.ToUInt32(hb,8)} blockSz={BitConverter.ToUInt32(hb,0xC)} blockSz2={BitConverter.ToUInt64(hb,0x10)} tableOff={BitConverter.ToUInt64(hb,0x18)} dataOff={BitConverter.ToUInt64(hb,0x20)} rounded={BitConverter.ToUInt64(hb,0x28)}");
 }
 
@@ -3260,6 +3273,7 @@ validate : Deep 8-stage structural check of a PKG (recommended)
 
   Options:
     --passcode <code>      32-char passcode (default: the fake-PKG passcode)
+    --playgo               require single-chunk map sizes and block checksums
     --fake-tolerant        treat all-zero digests/signatures (common in scene
                            FPKGs) as warnings instead of failures;
                            non-zero mismatches still fail
@@ -3292,6 +3306,8 @@ build : Build a PKG from a GP4 project
   Options:
     --out <out.pkg>           output file (default: <project>.pkg)
     --passcode <code>         32-char passcode (default: the fake-PKG passcode)
+    --refresh-playgo          rebuild and check single-chunk PlayGo metadata
+    --pfsc-input <path>       use a prebuilt PFSC with --out (implies refresh)
     --pfsc-mode <mode>        compressed (default) | store (no compression)
     --workers <n>             1 (default) for serial, 0 = all cores;
                               parallel build is byte-identical
@@ -3356,6 +3372,7 @@ repack : Extract a PKG and rebuild it, in one command
     --out <out.pkg>        output file (default: work-dir\<pkg>_rebuilt.pkg)
     --passcode <code>      32-char passcode (default: the fake-PKG passcode)
     --validate             run the 8-stage check on the result
+    --refresh-playgo       rebuild and check single-chunk PlayGo metadata
     --pfsc-mode <mode>     compressed (default) | store
     --workers <n>          1 (default) for serial, 0 = all cores
     --title <name>         override the game title
