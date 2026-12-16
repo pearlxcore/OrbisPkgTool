@@ -98,3 +98,13 @@ with tempfile.TemporaryDirectory() as work:
     assert dat.read_bytes() == invalid
     assert not list(root.glob("*.tmp"))
     print("PASS stale table, bad checksum, bad size, unsupported maps and cleanup")
+    if "--large" in sys.argv:
+        # Keep valid D32 metadata and put the only differing byte beyond 2 GiB.
+        for i in range(2):
+            with (root / f"{i}.pfs").open("wb") as stream:
+                stream.write((root / "base.pfs").read_bytes())
+                stream.seek(2**31 + 17)
+                stream.write(bytes([i]))
+                stream.truncate(2**31 + BLOCK)
+        assert "offset 0x80000011" in run("pfscompare", "0.pfs", "1.pfs")
+        print("PASS 64-bit pfscompare offset")
